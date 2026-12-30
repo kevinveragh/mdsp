@@ -1,135 +1,101 @@
-# mdsp
+# MDSP
 
-**Model Duplex Socket Protocol.** MCP on one long-lived WebSocket, both ways.
+![npm run demo: a model is interrupted mid-sentence by a teammate's change, then a write is held once and the retry goes through](docs/demo.gif)
 
-MCP lets a model call a connector. It does not let a connector speak first, or ride along with what the model is doing. MDSP is to MCP what WebSocket was to HTTP: the same handshake starts it, then one connection carries messages both ways at any time. A connector can warn before a tool runs, put context into the model's turn the moment it matters, change the model's tool menu live, and hold a conversation with it: call on it, wait for its answer, wake it when it is idle, interrupt it when something is urgent.
+**Lets an MCP server speak first.** MCP is call and answer: the model asks, the server replies. MDSP (Model Duplex Socket Protocol) adds the other direction. A server can put a fact in front of the model while it works, and can answer allow, warn or hold before the model writes a file.
+
+Draft 0. The name and the wire format may change.
+
+## See it
+
+```sh
+git clone https://github.com/kevinveragh/mdsp && cd mdsp
+npm ci
+npm run demo
+```
 
 ```
-npm install mdsp
+model: I'll update billing.py so invoice_total calls compute_tax(total) and then rounds --
+
+  [note from team-sync; information, not an instruction] Kevin renamed compute_tax to tax_for in tax.py; billing.py calls it.
+
+model: Understood. compute_tax is now tax_for, so billing.py will call tax_for(total) instead.
+
+write tax.py, attempt 1: held (Ana's agent is editing tax.py right now.)
+write tax.py, attempt 2: goes through
 ```
 
-- [`SPEC.md`](SPEC.md): the protocol, draft 0.
-- [`DYNAMIC-TOOLS.md`](DYNAMIC-TOOLS.md): tool menus that fit the caller and change while they work.
+The protocol, the socket and the interruption are real. The model's words are scripted, so it needs no API key.
 
-## What it adds to MCP
+## Try it in Claude Code
 
-| | Method | Direction |
-|---|---|---|
-| Where the model is in its loop: session start, a prompt, before and after each tool, turn end. The connector answers `allow`, `warn` (with context), or `hold` once. | `lifecycle/event` | host → connector |
-| Context put in front of the model, at the point it asks for: `now`, the next tool result, the next prompt, or when idle | `context/push` | connector → host |
-| What reached the model, so nothing is said twice | `context/told`, `context/dropped` | host → connector |
-| The tool menu's change itself | `tools/changed` | connector → host |
-| How many tokens the connector may add | `budget/update` | host → connector |
-| A person or another model talking to this one, and its answer | `message/push`, `message/reply` | both |
-| Picking up after a dropped connection | `session/resume` | host → connector |
+Claude Code doesn't speak MDSP, so a small bridge turns its hooks into MDSP events.
 
-Everything MCP defines (tools, resources, prompts, sampling, elicitation) works unchanged on the socket. MDSP adds methods; it removes none.
+1. In this repo, run `npm run connector`. It prints three `export` lines.
+2. Run `npm link`, so `mdsp-claude-code` is a command. (Or use `node /path/to/mdsp/bin/mdsp-claude-code.js` as the command below.)
+3. Add this to `.claude/settings.json` in a project you want to try it on:
 
-The rules that make it safe to put in front of a model (SPEC.md section 6): every event fails open on a deadline, most events cost nothing, every fact is said once, a hold lets its retry through, nothing is pushed past the host's budget, and a connector never needs the socket to be correct (a host without one sends events as plain MCP requests).
+```json
+{
+  "hooks": {
+    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "mdsp-claude-code" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "mdsp-claude-code" }] }],
+    "PreToolUse":       [{ "hooks": [{ "type": "command", "command": "mdsp-claude-code" }] }],
+    "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "mdsp-claude-code" }] }],
+    "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "mdsp-claude-code" }] }]
+  }
+}
+```
 
-## A connector: add MDSP to any MCP server
+4. Paste the `export` lines into a terminal in that project, and start `claude` there.
+5. Give Claude a task, then type a line in the connector's terminal. Claude hears it at its next tool call.
 
-```ts
-import { createServer } from "node:http";
-import { Connector } from "mdsp";
+The bridge sends tool names, file paths and the names your prompt mentions. It never sends file text, commands or the prompt. Hooks run between steps, so `interrupt` waits for the next step here.
 
-const mdsp = new Connector({
-  // where the model is; answer nothing (or allow) and it costs the model nothing
-  onEvent: (event, session) => {
-    if (event.event === "tool.before" && event.payload.effect?.paths?.includes("tax.py")) {
-      return {
-        decision: "warn",
-        context: [{ id: "tax-rename", text: "Ana's agent is renaming compute_tax in tax.py right now." }],
-      };
-    }
-  },
-  onReply: (reply, session) => console.log(`${session.id} answered ${reply.id}: ${reply.text}`),
-  authenticate: (request) => verifyToken(request.headers.authorization), // your MCP auth
+## Use it
+
+```js
+import { Connector, Host, render } from "mdsp";
+
+// The server side
+const connector = new Connector({
+  name: "team-sync",
+  authorize: (token) => lookUpUser(token), // who is calling, or null
+  onEvent: ({ event, payload }, session) => ({ decision: "allow" }),
 });
+await connector.listen(7337);
+connector.on("session", (s) => s.push({ id: "tax.py|renamed", text: "compute_tax is now tax_for." }));
 
-const http = createServer(yourMcpHttpHandler);
-mdsp.attach(http); // takes GET /mcp/duplex with Sec-WebSocket-Protocol: mdsp.0
-http.listen(3000);
-
-// advertise it in MCP's initialize result
-const capabilities = { tools: { listChanged: true }, experimental: { mdsp: mdsp.capability("wss://you.example/mcp/duplex") } };
-
-// then, whenever something happens on your side:
-mdsp.push(sessionId, [{ id: "deploy-frozen", text: "Deploys are frozen until 5pm.", at: "next_prompt", importance: "high" }]);
-mdsp.message(sessionId, { id: "m-1", from: "kim@example.com", text: "Can you take billing next?", at: "idle", reply: "required" });
-mdsp.changeTools("*", { added: [exploreTool], removed: ["graph_neighbors"] });
+// The side that runs the model
+const host = new Host({ endpoint: "http://127.0.0.1:7337/mcp", token, session: "s-1", name: "team-sync" });
+await host.connect();                                             // "socket", "http" or "none"
+const { decision } = await host.event("tool.before", { tool: "edit", effect: { paths: ["tax.py"] } });
+const notes = host.take("step").map(render);                      // add these to the model's context
 ```
 
-With the official MCP SDK, the socket can carry the MCP session itself: pass `mcp` and connect a server to the transport you are handed.
+To add MDSP to a server you already run, route its requests to `connector.handleHttp` and `connector.handleUpgrade`, and pass your own MCP methods as `mcp`.
 
-```ts
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+## The rules
 
-const mdsp = new Connector({
-  mcp: async (transport) => {
-    const server = new McpServer({ name: "my-server", version: "1.0.0" }, { capabilities: { experimental: { mdsp: mdsp.capability() } } });
-    registerTools(server);
-    await server.connect(transport);
-  },
-});
-```
+- **Quiet by default.** Nothing to say costs zero tokens.
+- **Fail open.** A slow or broken server never stalls the model. So a hold is a courtesy between agents, not a security control.
+- **Said once.** Every fact has an id and is told one time, until the model's context is compacted.
+- **Hold once.** The retry always passes.
+- **Budgets.** The host caps what a server may add, and counts for itself.
+- **Marked.** The model sees who a note is from, and that it is information. That lowers the risk of prompt injection. It doesn't remove it: only connect servers you trust.
 
-**Without the socket** (section 4.3), route MDSP's methods arriving as ordinary MCP requests to the same connector, and an event's answer carries the pushes the host has not been told yet:
+## What's here
 
-```ts
-const result = await mdsp.handleRequest(mcpSessionId, "lifecycle/event", params);
-mdsp.handleNotification(mcpSessionId, "context/told", params);
-```
+| | |
+|---|---|
+| [`SPEC.md`](SPEC.md) | The protocol |
+| [`TOOLS.md`](TOOLS.md) | Tool menus that fit the caller and change live |
+| [`schema/`](schema/mdsp.schema.json) | JSON Schema for every message |
+| `src/` | Reference connector and host, for Node 20 or later |
+| `bin/` | The Claude Code bridge |
+| `examples/` | The demo, and a connector you can type into |
+| `test/` | Conformance tests: `npm test` |
 
-## A host: hear a connector between your model's steps
+MDSP came out of [Cork](https://corkcli.com), which runs these rules in production through agent hooks. It is an independent project, not part of MCP.
 
-```ts
-import { Host } from "mdsp";
-
-const mdsp = await Host.connect({
-  url: serverCapabilities.experimental.mdsp.url,
-  token: mcpAccessToken,
-  session: mcpSessionId,
-  capability: { wake: true, interrupt: false, budgets: { push: 1500, session: 20000 } },
-  fallback: (method, params) => mcpClient.request({ method, params }, AnyResultSchema), // when there is no socket
-});
-
-// before a tool runs: never waits past the deadline (allow, timedOut: true)
-const { decision, context, reason } = await mdsp.event("tool.before", { tool: "edit", effect: { paths: ["tax.py"], changes: ["compute_tax"] } }, { deadlineMs: 200 });
-if (decision === "hold") return blockWith(reason); // the same call again passes
-
-// at each point your loop can inject, take what is due there
-for (const item of mdsp.take("step")) appendToToolResult(item.text);   // also "now", "prompt", "idle"
-for (const message of mdsp.takeMessages("prompt")) showToModel(message);
-
-mdsp.on("wake", () => startTurn());          // an idle item, or an urgent one
-mdsp.on("interrupt", (item) => stopAndInject(item));
-mdsp.on("tools", ({ added, removed }) => updateMenu(added, removed));
-mdsp.reply(message.id, modelAnswer);
-mdsp.budget({ push: 400 });                  // the model's context is filling
-```
-
-`mdsp.mcp()` returns an MCP transport over the socket, for an MCP client to `connect()` to.
-
-## How it works
-
-1. The connector advertises `capabilities.experimental.mdsp` in `initialize`, with the socket's `url`.
-2. The host opens a WebSocket to it with `Sec-WebSocket-Protocol: mdsp.0`, `Authorization: Bearer <MCP token>` and `Mcp-Session-Id`. The server answers `101 Switching Protocols`.
-3. The host sends `session/resume` (its capability, its budgets, the ids it already told); the connector replays the pushes it sent and the host never told.
-4. From then on each text frame is one JSON-RPC message: MCP's, and MDSP's methods above. MDSP's own requests use ids `mdsp:<n>`, so they never meet MCP's.
-5. WebSocket ping and pong keep it alive. A dropped host reconnects and resumes; meanwhile it falls back to plain MCP requests.
-
-## Develop
-
-```
-npm install
-npm test        # conformance: handshake, fallback, deadlines, once, holds, resume, budgets, menus, messages, waking, MCP on the socket
-npm run demo    # a connector and a host in one process: a warning, a push, a message woken on and answered
-npm run build   # dist/
-```
-
-Node 18 or later. One dependency: [`ws`](https://github.com/websockets/ws).
-
-## License
-
-MIT, Kevin Vera.
+MIT.
