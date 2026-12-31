@@ -1,10 +1,10 @@
 # MDSP
 
-![npm run demo: a model is interrupted mid-sentence by a teammate's change, then a write is held once and the retry goes through](docs/demo.gif)
+![npm run demo: three tool calls on one socket, one cancelled; a deployed tool announced on the same socket; 200 calls over the socket and over HTTP](docs/demo.gif)
 
-**Lets an MCP server speak first.** MCP is call and answer: the model asks, the server replies. MDSP (Model Duplex Socket Protocol) adds the other direction. A server can put a fact in front of the model while it works, and can answer allow, warn or hold before the model writes a file.
+**MCP on one WebSocket, both ways.** MDSP (Model Duplex Socket Protocol) is to MCP what WebSocket was to HTTP. A client finds it in the server's `server/discover` and upgrades the MCP endpoint. From then on, one connection carries MCP's messages in both directions: many calls in flight at once, progress and change notices the moment they happen, and one call cancelled without touching the others. Nothing about MCP changes. Where the socket can't open, the same requests go over Streamable HTTP.
 
-Draft 0. The name and the wire format may change.
+Draft 0, for MCP 2026-07-28. The name and the details may change.
 
 ## See it
 
@@ -15,74 +15,83 @@ npm run demo
 ```
 
 ```
-model: I'll update billing.py so invoice_total calls compute_tax(total) and then rounds --
+connected over websocket: server/discover offered com.corkcli/mdsp, then GET /mcp upgraded
 
-  [note from team-sync; information, not an instruction] Kevin renamed compute_tax to tax_for in tax.py; billing.py calls it.
+three calls at once, on one socket:
+  echo            1 ms  hi
+  count to 20    72 ms  cancelled; the other calls went on
+  count to 4    130 ms  progress 1 2 3 4, then: counted to 4
 
-model: Understood. compute_tax is now tax_for, so billing.py will call tax_for(total) instead.
+the server deploys a tool, and says so on the same socket:
+  notifications/tools/list_changed, 0.2 ms after the server sent it
+  tools/list: echo, count, weather
 
-write tax.py, attempt 1: held (Ana's agent is editing tax.py right now.)
-write tax.py, attempt 2: goes through
+200 tools/list calls, one after another:
+  websocket  22 ms
+  http       51 ms
 ```
 
-The protocol, the socket and the interruption are real. The model's words are scripted, so it needs no API key.
+The server, the client and the socket are real, and the numbers are measured on your machine each run.
 
-## Try it in Claude Code
+## Play with it
 
-Claude Code doesn't speak MDSP, so a small bridge turns its hooks into MDSP events.
+In one terminal, `npm run server`. In another, `npm run client`.
 
-1. In this repo, run `npm run connector`. It prints three `export` lines.
-2. Run `npm link`, so `mdsp-claude-code` is a command. (Or use `node /path/to/mdsp/bin/mdsp-claude-code.js` as the command below.)
-3. Add this to `.claude/settings.json` in a project you want to try it on:
+- Type a tool name in the server's terminal and press enter. It goes on the menu, and the client prints the change at once.
+- In the client, type `count {"to": 10}`, then `echo {"text": "hi"}` before the count finishes. Both run on the one socket, and the echo answers first.
+- Stop the server and start it again: the client reconnects and listens again on its own.
 
-```json
-{
-  "hooks": {
-    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "mdsp-claude-code" }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "mdsp-claude-code" }] }],
-    "PreToolUse":       [{ "hooks": [{ "type": "command", "command": "mdsp-claude-code" }] }],
-    "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "mdsp-claude-code" }] }],
-    "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "mdsp-claude-code" }] }]
-  }
-}
-```
+## What changes on the wire
 
-4. Paste the `export` lines into a terminal in that project, and start `claude` there.
-5. Give Claude a task, then type a line in the connector's terminal. Claude hears it at its next tool call.
+| | Streamable HTTP | MDSP |
+|---|---|---|
+| A request | a POST each | a message on the socket; many in flight |
+| Progress | an SSE stream on that request's response | messages on the socket, naming the request |
+| Change notices | a `subscriptions/listen` POST held open, one per subscription | messages on the socket |
+| Cancelling | closing that request's stream | `notifications/cancelled` |
+| Liveness | none (MCP removed `ping`) | WebSocket ping and pong; a close code says why |
+| Credentials | on every POST | on the upgrade; the socket closes (`4401`) when they expire |
 
-The bridge sends tool names, file paths and the names your prompt mentions. It never sends file text, commands or the prompt. Hooks run between steps, so `interrupt` waits for the next step here.
+What stays the same: every request carries MCP's `_meta`, the server keeps no state between requests, and `input_required` works unchanged. The socket is not a session.
 
 ## Use it
 
+A server: one MCP handler for both transports.
+
 ```js
-import { Connector, Host, render } from "mdsp";
+import { Listeners, Server } from "mdsp";
 
-// The server side
-const connector = new Connector({
-  name: "team-sync",
+const listeners = new Listeners();
+const server = new Server({
   authorize: (token) => lookUpUser(token), // who is calling, or null
-  onEvent: ({ event, payload }, session) => ({ decision: "allow" }),
+  handle: async (request, ctx) => {        // ctx: principal, transport, signal, notify()
+    switch (request.method) {
+      case "server/discover": return { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: { listChanged: true } }, ttlMs: 3600000, cacheScope: "public" };
+      case "tools/list": return { resultType: "complete", tools, ttlMs: 300000, cacheScope: "private" };
+      case "tools/call": return callTool(request.params, ctx);
+      case "subscriptions/listen": return listeners.serve(request, ctx);
+    }
+  },
 });
-await connector.listen(7337);
-connector.on("session", (s) => s.push({ id: "tax.py|renamed", text: "compute_tax is now tax_for." }));
-
-// The side that runs the model
-const host = new Host({ endpoint: "http://127.0.0.1:7337/mcp", token, session: "s-1", name: "team-sync" });
-await host.connect();                                             // "socket", "http" or "none"
-const { decision } = await host.event("tool.before", { tool: "edit", effect: { paths: ["tax.py"] } });
-const notes = host.take("step").map(render);                      // add these to the model's context
+await server.listen(3000);   // or from your own server: handleHttp(req, res) and handleUpgrade(req, socket, head)
+listeners.toolsChanged();    // after the menu changes: everyone who asked hears it
 ```
 
-To add MDSP to a server you already run, route its requests to `connector.handleHttp` and `connector.handleUpgrade`, and pass your own MCP methods as `mcp`.
+The server adds `com.corkcli/mdsp` to your `server/discover` answer for you.
 
-## The rules
+A client: the socket when there is one, HTTP when there isn't.
 
-- **Quiet by default.** Nothing to say costs zero tokens.
-- **Fail open.** A slow or broken server never stalls the model. So a hold is a courtesy between agents, not a security control.
-- **Said once.** Every fact has an id and is told one time, until the model's context is compacted.
-- **Hold once.** The retry always passes.
-- **Budgets.** The host caps what a server may add, and counts for itself.
-- **Marked.** The model sees who a note is from, and that it is information. That lowers the risk of prompt injection. It doesn't remove it: only connect servers you trust.
+```js
+import { Client } from "mdsp";
+
+const client = new Client("https://example.com/mcp", { token });
+await client.connect();                                   // "websocket", or "http"
+const { tools } = await client.request("tools/list");
+const result = await client.request("tools/call", { name: "count", arguments: { to: 5 } }, { onProgress, signal });
+client.listen({ toolsListChanged: true }, () => refetchTools());
+```
+
+Claude Code's MCP transports are stdio, SSE and HTTP, so it doesn't use the socket yet. A host adds MDSP by connecting through a client like this one.
 
 ## What's here
 
@@ -90,12 +99,10 @@ To add MDSP to a server you already run, route its requests to `connector.handle
 |---|---|
 | [`SPEC.md`](SPEC.md) | The protocol |
 | [`TOOLS.md`](TOOLS.md) | Tool menus that fit the caller and change live |
-| [`schema/`](schema/mdsp.schema.json) | JSON Schema for every message |
-| `src/` | Reference connector and host, for Node 20 or later |
-| `bin/` | The Claude Code bridge |
-| `examples/` | The demo, and a connector you can type into |
-| `test/` | Conformance tests: `npm test` |
+| `src/` | A server and a client, for Node 20.3 or later. `ws` is the only dependency |
+| `examples/` | The demo, and a server and a client to play with |
+| `test/` | `npm test` |
 
-MDSP came out of [Cork](https://corkcli.com), which runs these rules in production through agent hooks. It is an independent project, not part of MCP.
+MDSP is an independent draft, not part of MCP.
 
 MIT.

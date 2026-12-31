@@ -1,56 +1,48 @@
-// One command, no API key: a scripted stand-in for a model is mid-answer when a teammate's change arrives.
-// The protocol, the socket and the interruption are real; only the model's words are scripted.
+// One command: an MCP server and a client on one socket. Everything here is real; nothing is scripted but the tools.
 import { setTimeout as sleep } from "node:timers/promises";
-import { Connector, Host, render } from "../src/index.js";
+import { Client, Server } from "../src/index.js";
+import { example } from "./example.js";
 
-const connector = new Connector({
-  name: "team-sync",
-  authorize: (t) => (t === "demo" ? "demo-user" : null),
-  onEvent: ({ event, payload }) => event === "tool.before" && payload.effect.paths.includes("tax.py")
-    ? { decision: "hold", once: "tax.py|ana", reason: "Ana's agent is editing tax.py right now." } : {},
+const mcp = example({ name: "demo" });
+const server = new Server({ handle: mcp.handle });
+const endpoint = await server.listen();
+const client = new Client(endpoint);
+const call = (name, args, options) => client.request("tools/call", { name, arguments: args }, options).then((r) => r.content[0].text);
+
+console.log(`connected over ${await client.connect()}: server/discover offered com.corkcli/mdsp, then GET /mcp upgraded\n`);
+
+console.log("three calls at once, on one socket:");
+const started = performance.now();
+const ms = () => `${Math.round(performance.now() - started)} ms`.padStart(7);
+const counted = [];
+const stop = new AbortController();
+await Promise.all([
+  call("echo", { text: "hi" }).then((r) => console.log(`  echo         ${ms()}  ${r}`)),
+  call("count", { to: 4 }, { onProgress: (p) => counted.push(p.progress) })
+    .then((r) => console.log(`  count to 4   ${ms()}  progress ${counted.join(" ")}, then: ${r}`)),
+  call("count", { to: 20 }, { signal: stop.signal })
+    .catch(() => console.log(`  count to 20  ${ms()}  cancelled; the other calls went on`)),
+  sleep(70).then(() => stop.abort()),
+]);
+
+console.log("\nthe server deploys a tool, and says so on the same socket:");
+let sent;
+const notice = await new Promise((ok) => {
+  client.listen({ toolsListChanged: true }, ok).acknowledged.then(() => {
+    sent = performance.now();
+    mcp.deploy("weather");
+  });
 });
-const endpoint = await connector.listen();
+console.log(`  ${notice.method}, ${(performance.now() - sent).toFixed(1)} ms after the server sent it`);
+const { tools } = await client.request("tools/list");
+console.log(`  tools/list: ${tools.map((t) => t.name).join(", ")}`);
 
-const model = async function* (context) {
-  const knows = context.some((c) => c.includes("tax_for"));
-  const words = knows
-    ? "Understood. compute_tax is now tax_for, so billing.py will call tax_for(total) instead."
-    : "I'll update billing.py so invoice_total calls compute_tax(total) and then rounds the result, and then I will";
-  for (const w of words.split(" ")) { await sleep(70); yield w + " "; }
-};
-
-const host = new Host({ endpoint, token: "demo", session: "s-1", name: "team-sync", interrupt: true });
-console.log(`connected over: ${await host.connect()}\n`);
-
-const context = [];
-let stop = false;
-host.on("interrupt", () => { stop = true; });
-setTimeout(() => {
-  for (const s of connector.sessions.values()) {
-    s.push({ id: "tax.py::compute_tax|ren|tax_for", at: "interrupt", text: "Kevin renamed compute_tax to tax_for in tax.py; billing.py calls it." });
-  }
-}, 650);
-
-for (let done = false; !done;) {
-  stop = false;
-  done = true;
-  process.stdout.write("model: ");
-  for await (const word of model(context)) {
-    process.stdout.write(word);
-    if (stop) { // stop generating, add the note, continue: what a voice agent does when you talk over it
-      const notes = host.take("step").map(render);
-      console.log(`--\n\n  ${notes.join("\n  ")}\n`);
-      context.push(...notes);
-      done = false;
-      break;
-    }
-  }
+console.log("\n200 tools/list calls, one after another:");
+for (const transport of ["websocket", "http"]) {
+  const t = performance.now();
+  for (let i = 0; i < 200; i++) await client.request("tools/list", {}, { transport });
+  console.log(`  ${transport.padEnd(9)}  ${Math.round(performance.now() - t)} ms`);
 }
 
-console.log("\n");
-for (const attempt of [1, 2]) {
-  const { decision, reason } = await host.event("tool.before", { tool: "edit", effect: { paths: ["tax.py"] } });
-  console.log(`write tax.py, attempt ${attempt}: ${decision === "hold" ? `held (${reason})` : "goes through"}`);
-}
-host.close();
-await connector.close();
+client.close();
+await server.close();

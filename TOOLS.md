@@ -1,6 +1,6 @@
 # Dynamic tool menus for MCP
 
-**Draft 0 · December 23, 2026 · Kevin Vera** · a companion to MDSP · revised December 30, 2026 for MCP 2026-07-28
+**Draft 0 · December 23, 2026 · Kevin Vera** · a companion to MDSP · revised December 31, 2026 for MCP 2026-07-28
 
 A connector's tool menu is usually a constant: the same list for everyone,
 all the time. It does not have to be, and it should not be. Every
@@ -61,13 +61,12 @@ from these inputs, applied in this order:
 3. **What they may do.** A read-only member does not see tools that change
    state. Showing a model a tool it will be refused teaches it to ignore
    refusals.
-4. **What the host already covers.** When the host's own events already do a
-   tool's job (MDSP's lifecycle events, section 5.1 there: the host reports
-   each edit, so the model need not), that tool comes off the menu. The host
-   says so on the request itself: a host that sends MDSP events declares
-   `extensions["com.corkcli/mdsp"]` in its client capabilities, with the
-   events it sends. The connector MUST NOT infer it from earlier traffic on
-   the same connection.
+4. **What the host already covers.** When the host already does a tool's job
+   by itself (it reports each edit through its own hooks, so the model need
+   not), that tool comes off the menu. The host says so on the request
+   itself, in its client capabilities (an extension that names what it
+   covers). The connector MUST NOT infer it from earlier traffic on the same
+   connection.
 5. **What the connector has to offer them.** A tool whose data is empty for
    this caller comes off (Cork lists `skills` only when one of the caller's
    servers shares a skill).
@@ -223,12 +222,14 @@ the caller may use them.
 
 ## 8. In a duplex session (MDSP)
 
-MCP stays on its own transport, and the MDSP socket carries only MDSP's
-methods. One of them is `tools/changed` (SPEC 5.4), the same change as 4.2:
-the connector sends it the moment the caller's menu changes, and the host
-applies it before the model's next step. The menu is still the caller's, not
-the socket's: a second socket from the same caller sees the same menu. The
-TTL remains the fallback when the socket is down.
+On an MDSP socket, MCP's messages all travel on one connection, so a
+`subscriptions/listen` made on it gets `list_changed` on the socket the
+moment the connector sends it (SPEC section 9). The proposed
+`notifications/tools/changed` (4.2) is an MCP notification like any other,
+so it would travel the same way, unchanged. The menu is still the caller's,
+not the socket's: a second socket from the same caller sees the same menu,
+and a list MUST NOT vary per socket. The TTL remains the floor when there is
+no socket.
 
 ---
 
@@ -264,5 +265,5 @@ Not built yet: `server/discover` and `subscriptions/listen`, the change form
 - How should a host tell the model a tool disappeared mid-task: a system line,
   or only when it next reaches for it?
 - Should hidden tools be searchable by default, or only on a capability?
-- What should a host declare for 2.4: the MDSP extension and its events, or a
-  list of the tools its events cover?
+- What should a host declare for 2.4: an extension that names what its hooks
+  do, or a list of the tools they cover?
