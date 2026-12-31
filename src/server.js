@@ -26,12 +26,15 @@ const REASON = { 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404:
 export class Server {
   constructor({
     handle, authorize = () => "anonymous", path = "/mcp", origins = [], versions = [MCP_VERSION],
-    socket = true, maxBytes = MAX_BYTES, pingMs = 30_000,
+    socket = true, maxBytes = MAX_BYTES, pingMs = 30_000, server,
   }) {
     if (typeof handle !== "function") throw new TypeError("handle(request, ctx) is required");
     Object.assign(this, { handle, authorize, path, origins, versions, socket, maxBytes, pingMs });
     this.sockets = new Set();
     this.wss = new WebSocketServer({ noServer: true, maxPayload: maxBytes, handleProtocols: (p) => p.has(SUBPROTOCOL) && SUBPROTOCOL });
+    // As with ws's { server }: upgrades at `path` are taken here, any others left to the server's other listeners.
+    // Its POSTs stay with your request handler, which passes the ones for `path` to handleHttp.
+    server?.on("upgrade", (req, socket, head) => { if (pathOf(req) === this.path) this.handleUpgrade(req, socket, head); });
   }
 
   /** What server/discover lists under capabilities.extensions["com.corkcli/mdsp"]. Added for you if the handler leaves it out. */

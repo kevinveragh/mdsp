@@ -6,6 +6,14 @@
 
 Draft 0, for MCP 2026-07-28. The name and the details may change.
 
+## Install
+
+```sh
+npm install github:kevinveragh/mdsp     # until it is on npm: npm install mdsp
+```
+
+One package, a server and a client, like `ws`. It needs Node 20.3 or later, and `ws` is its only dependency.
+
 ## See it
 
 ```sh
@@ -73,11 +81,11 @@ const server = new Server({
     }
   },
 });
-await server.listen(3000);   // or from your own server: handleHttp(req, res) and handleUpgrade(req, socket, head)
+await server.listen(3000);
 listeners.toolsChanged();    // after the menu changes: everyone who asked hears it
 ```
 
-The server adds `com.corkcli/mdsp` to your `server/discover` answer for you.
+The server adds `com.corkcli/mdsp` to your `server/discover` answer for you. Like ws's `WebSocketServer`, it can run on its own (`listen`), share an HTTP server you run (`new Server({ handle, server: httpServer })`, with your request handler passing the MCP path's POSTs to `server.handleHttp(req, res)`), or take both by hand (`handleHttp` and `handleUpgrade(req, socket, head)`).
 
 A client: the socket when there is one, HTTP when there isn't.
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { afterEach, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { WebSocket } from "ws";
@@ -360,6 +361,20 @@ test("an initialize-era server can take the socket too: it checks its own versio
   ws.send(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "c", version: "1" } } }));
   await until(() => ws.frames.length === 1);
   assert.equal(ws.frames[0].result.capabilities.experimental[EXTENSION].version, "0");
+});
+
+test("on an HTTP server you run, as with ws's { server }: the socket at its path, your routes untouched", async () => {
+  const handle = async (req) => (req.method === "server/discover" ? { resultType: "complete", supportedVersions: [MCP_VERSION], capabilities: {}, ttlMs: 0, cacheScope: "public" } : text("hi"));
+  const http = createServer((req, res) => (new URL(req.url, "http://x").pathname === "/mcp" ? mdsp.handleHttp(req, res) : res.end("my app")));
+  const mdsp = new Server({ handle, server: http });
+  await new Promise((ok) => http.listen(0, "127.0.0.1", ok));
+  cleanup.push(async () => { await mdsp.close(); http.closeAllConnections(); await new Promise((ok) => http.close(ok)); });
+  const base = `http://127.0.0.1:${http.address().port}`;
+  assert.equal(await (await fetch(`${base}/`)).text(), "my app");
+  const c = new Client(`${base}/mcp`);
+  cleanup.push(() => c.close());
+  assert.equal(await c.connect(), "websocket");
+  assert.equal(said(await c.request("tools/call", { name: "any" })), "hi");
 });
 
 test("the token goes only to the MCP server's own host, encrypted unless it stays on this machine", () => {
