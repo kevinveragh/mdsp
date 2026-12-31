@@ -1,135 +1,116 @@
-# mdsp
+# MDSP
 
-**Model Duplex Socket Protocol.** MCP on one long-lived WebSocket, both ways.
+![npm run demo: three tool calls on one socket, one cancelled; a deployed tool announced on the same socket; 200 calls over the socket and over HTTP](docs/demo.gif)
 
-MCP lets a model call a connector. It does not let a connector speak first, or ride along with what the model is doing. MDSP is to MCP what WebSocket was to HTTP: the same handshake starts it, then one connection carries messages both ways at any time. A connector can warn before a tool runs, put context into the model's turn the moment it matters, change the model's tool menu live, and hold a conversation with it: call on it, wait for its answer, wake it when it is idle, interrupt it when something is urgent.
+**MCP on one WebSocket, both ways.** MDSP (Model Duplex Socket Protocol) is to MCP what WebSocket was to HTTP. A client finds it in the server's `server/discover` and upgrades the MCP endpoint. From then on, one connection carries MCP's messages in both directions: many calls in flight at once, progress and change notices the moment they happen, and one call cancelled without touching the others. Nothing about MCP changes. Where the socket can't open, the same requests go over Streamable HTTP.
+
+Draft 0, for MCP 2026-07-28. The name and the details may change.
+
+## Install
+
+```sh
+npm install github:kevinveragh/mdsp     # until it is on npm: npm install mdsp
+```
+
+One package, a server and a client, like `ws`. It needs Node 20.3 or later, and `ws` is its only dependency.
+
+## See it
+
+```sh
+git clone https://github.com/kevinveragh/mdsp && cd mdsp
+npm ci
+npm run demo
+```
 
 ```
-npm install mdsp
+connected over websocket: server/discover offered com.corkcli/mdsp, then GET /mcp upgraded
+
+three calls at once, on one socket:
+  echo            1 ms  hi
+  count to 20    72 ms  cancelled; the other calls went on
+  count to 4    130 ms  progress 1 2 3 4, then: counted to 4
+
+the server deploys a tool, and says so on the same socket:
+  notifications/tools/list_changed, 0.2 ms after the server sent it
+  tools/list: echo, count, weather
+
+200 tools/list calls, one after another:
+  websocket  22 ms
+  http       51 ms
 ```
 
-- [`SPEC.md`](SPEC.md): the protocol, draft 0.
-- [`DYNAMIC-TOOLS.md`](DYNAMIC-TOOLS.md): tool menus that fit the caller and change while they work.
+The server, the client and the socket are real, and the numbers are measured on your machine each run.
 
-## What it adds to MCP
+## Play with it
 
-| | Method | Direction |
+In one terminal, `npm run server`. In another, `npm run client`.
+
+- Type a tool name in the server's terminal and press enter. It goes on the menu, and the client prints the change at once.
+- In the client, type `count {"to": 10}`, then `echo {"text": "hi"}` before the count finishes. Both run on the one socket, and the echo answers first.
+- Stop the server and start it again: the client reconnects and listens again on its own.
+
+## What changes on the wire
+
+| | Streamable HTTP | MDSP |
 |---|---|---|
-| Where the model is in its loop: session start, a prompt, before and after each tool, turn end. The connector answers `allow`, `warn` (with context), or `hold` once. | `lifecycle/event` | host → connector |
-| Context put in front of the model, at the point it asks for: `now`, the next tool result, the next prompt, or when idle | `context/push` | connector → host |
-| What reached the model, so nothing is said twice | `context/told`, `context/dropped` | host → connector |
-| The tool menu's change itself | `tools/changed` | connector → host |
-| How many tokens the connector may add | `budget/update` | host → connector |
-| A person or another model talking to this one, and its answer | `message/push`, `message/reply` | both |
-| Picking up after a dropped connection | `session/resume` | host → connector |
+| A request | a POST each | a message on the socket; many in flight |
+| Progress | an SSE stream on that request's response | messages on the socket, naming the request |
+| Change notices | a `subscriptions/listen` POST held open, one per subscription | messages on the socket |
+| Cancelling | closing that request's stream | `notifications/cancelled` |
+| Liveness | none (MCP removed `ping`) | WebSocket ping and pong; a close code says why |
+| Credentials | on every POST | on the upgrade; the socket closes (`4401`) when they expire |
 
-Everything MCP defines (tools, resources, prompts, sampling, elicitation) works unchanged on the socket. MDSP adds methods; it removes none.
+What stays the same: every request carries MCP's `_meta`, the server keeps no state between requests, and `input_required` works unchanged. The socket is not a session.
 
-The rules that make it safe to put in front of a model (SPEC.md section 6): every event fails open on a deadline, most events cost nothing, every fact is said once, a hold lets its retry through, nothing is pushed past the host's budget, and a connector never needs the socket to be correct (a host without one sends events as plain MCP requests).
+## Use it
 
-## A connector: add MDSP to any MCP server
+A server: one MCP handler for both transports.
 
-```ts
-import { createServer } from "node:http";
-import { Connector } from "mdsp";
+```js
+import { Listeners, Server } from "mdsp";
 
-const mdsp = new Connector({
-  // where the model is; answer nothing (or allow) and it costs the model nothing
-  onEvent: (event, session) => {
-    if (event.event === "tool.before" && event.payload.effect?.paths?.includes("tax.py")) {
-      return {
-        decision: "warn",
-        context: [{ id: "tax-rename", text: "Ana's agent is renaming compute_tax in tax.py right now." }],
-      };
+const listeners = new Listeners();
+const server = new Server({
+  authorize: (token) => lookUpUser(token), // who is calling, or null
+  handle: async (request, ctx) => {        // ctx: principal, transport, signal, notify()
+    switch (request.method) {
+      case "server/discover": return { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: { listChanged: true } }, ttlMs: 3600000, cacheScope: "public" };
+      case "tools/list": return { resultType: "complete", tools, ttlMs: 300000, cacheScope: "private" };
+      case "tools/call": return callTool(request.params, ctx);
+      case "subscriptions/listen": return listeners.serve(request, ctx);
     }
   },
-  onReply: (reply, session) => console.log(`${session.id} answered ${reply.id}: ${reply.text}`),
-  authenticate: (request) => verifyToken(request.headers.authorization), // your MCP auth
 });
-
-const http = createServer(yourMcpHttpHandler);
-mdsp.attach(http); // takes GET /mcp/duplex with Sec-WebSocket-Protocol: mdsp.0
-http.listen(3000);
-
-// advertise it in MCP's initialize result
-const capabilities = { tools: { listChanged: true }, experimental: { mdsp: mdsp.capability("wss://you.example/mcp/duplex") } };
-
-// then, whenever something happens on your side:
-mdsp.push(sessionId, [{ id: "deploy-frozen", text: "Deploys are frozen until 5pm.", at: "next_prompt", importance: "high" }]);
-mdsp.message(sessionId, { id: "m-1", from: "kim@example.com", text: "Can you take billing next?", at: "idle", reply: "required" });
-mdsp.changeTools("*", { added: [exploreTool], removed: ["graph_neighbors"] });
+await server.listen(3000);
+listeners.toolsChanged();    // after the menu changes: everyone who asked hears it
 ```
 
-With the official MCP SDK, the socket can carry the MCP session itself: pass `mcp` and connect a server to the transport you are handed.
+The server adds `com.corkcli/mdsp` to your `server/discover` answer for you. Like ws's `WebSocketServer`, it can run on its own (`listen`), share an HTTP server you run (`new Server({ handle, server: httpServer })`, with your request handler passing the MCP path's POSTs to `server.handleHttp(req, res)`), or take both by hand (`handleHttp` and `handleUpgrade(req, socket, head)`).
 
-```ts
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+A client: the socket when there is one, HTTP when there isn't.
 
-const mdsp = new Connector({
-  mcp: async (transport) => {
-    const server = new McpServer({ name: "my-server", version: "1.0.0" }, { capabilities: { experimental: { mdsp: mdsp.capability() } } });
-    registerTools(server);
-    await server.connect(transport);
-  },
-});
+```js
+import { Client } from "mdsp";
+
+const client = new Client("https://example.com/mcp", { token });
+await client.connect();                                   // "websocket", or "http"
+const { tools } = await client.request("tools/list");
+const result = await client.request("tools/call", { name: "count", arguments: { to: 5 } }, { onProgress, signal });
+client.listen({ toolsListChanged: true }, () => refetchTools());
 ```
 
-**Without the socket** (section 4.3), route MDSP's methods arriving as ordinary MCP requests to the same connector, and an event's answer carries the pushes the host has not been told yet:
+Claude Code's MCP transports are stdio, SSE and HTTP, so it doesn't use the socket yet. A host adds MDSP by connecting through a client like this one.
 
-```ts
-const result = await mdsp.handleRequest(mcpSessionId, "lifecycle/event", params);
-mdsp.handleNotification(mcpSessionId, "context/told", params);
-```
+## What's here
 
-## A host: hear a connector between your model's steps
+| | |
+|---|---|
+| [`SPEC.md`](SPEC.md) | The protocol |
+| [`TOOLS.md`](TOOLS.md) | Tool menus that fit the caller and change live |
+| `src/` | A server and a client, for Node 20.3 or later. `ws` is the only dependency |
+| `examples/` | The demo, and a server and a client to play with |
+| `test/` | `npm test` |
 
-```ts
-import { Host } from "mdsp";
+MDSP is an independent draft, not part of MCP.
 
-const mdsp = await Host.connect({
-  url: serverCapabilities.experimental.mdsp.url,
-  token: mcpAccessToken,
-  session: mcpSessionId,
-  capability: { wake: true, interrupt: false, budgets: { push: 1500, session: 20000 } },
-  fallback: (method, params) => mcpClient.request({ method, params }, AnyResultSchema), // when there is no socket
-});
-
-// before a tool runs: never waits past the deadline (allow, timedOut: true)
-const { decision, context, reason } = await mdsp.event("tool.before", { tool: "edit", effect: { paths: ["tax.py"], changes: ["compute_tax"] } }, { deadlineMs: 200 });
-if (decision === "hold") return blockWith(reason); // the same call again passes
-
-// at each point your loop can inject, take what is due there
-for (const item of mdsp.take("step")) appendToToolResult(item.text);   // also "now", "prompt", "idle"
-for (const message of mdsp.takeMessages("prompt")) showToModel(message);
-
-mdsp.on("wake", () => startTurn());          // an idle item, or an urgent one
-mdsp.on("interrupt", (item) => stopAndInject(item));
-mdsp.on("tools", ({ added, removed }) => updateMenu(added, removed));
-mdsp.reply(message.id, modelAnswer);
-mdsp.budget({ push: 400 });                  // the model's context is filling
-```
-
-`mdsp.mcp()` returns an MCP transport over the socket, for an MCP client to `connect()` to.
-
-## How it works
-
-1. The connector advertises `capabilities.experimental.mdsp` in `initialize`, with the socket's `url`.
-2. The host opens a WebSocket to it with `Sec-WebSocket-Protocol: mdsp.0`, `Authorization: Bearer <MCP token>` and `Mcp-Session-Id`. The server answers `101 Switching Protocols`.
-3. The host sends `session/resume` (its capability, its budgets, the ids it already told); the connector replays the pushes it sent and the host never told.
-4. From then on each text frame is one JSON-RPC message: MCP's, and MDSP's methods above. MDSP's own requests use ids `mdsp:<n>`, so they never meet MCP's.
-5. WebSocket ping and pong keep it alive. A dropped host reconnects and resumes; meanwhile it falls back to plain MCP requests.
-
-## Develop
-
-```
-npm install
-npm test        # conformance: handshake, fallback, deadlines, once, holds, resume, budgets, menus, messages, waking, MCP on the socket
-npm run demo    # a connector and a host in one process: a warning, a push, a message woken on and answered
-npm run build   # dist/
-```
-
-Node 18 or later. One dependency: [`ws`](https://github.com/websockets/ws).
-
-## License
-
-MIT, Kevin Vera.
+MIT.

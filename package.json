@@ -1,51 +1,18 @@
 {
   "name": "mdsp",
-  "version": "0.1.0",
-  "description": "Model Duplex Socket Protocol: MCP on one long-lived WebSocket, both ways. A connector can warn before a tool runs, push context into a model's turn, change its menu live and message it; a host fails open on every deadline.",
+  "version": "0.0.1",
+  "description": "Model Duplex Socket Protocol: MCP on one WebSocket, both ways.",
   "type": "module",
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    }
-  },
-  "files": [
-    "dist",
-    "SPEC.md",
-    "DYNAMIC-TOOLS.md"
-  ],
-  "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "test": "tsc -p tsconfig.test.json && node --test --test-timeout=15000 .test-build/test/mdsp.test.js",
-    "prepublishOnly": "npm run build && npm test",
-    "demo": "tsc -p tsconfig.test.json && node .test-build/examples/demo.js"
-  },
-  "dependencies": {
-    "ws": "^8.18.0"
-  },
-  "devDependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.3",
-    "@types/node": "^24.10.0",
-    "@types/ws": "^8.18.1",
-    "typescript": "5.9.3"
-  },
-  "engines": {
-    "node": ">=18"
-  },
-  "keywords": [
-    "mcp",
-    "model-context-protocol",
-    "websocket",
-    "duplex",
-    "agents",
-    "llm"
-  ],
-  "author": "Kevin Vera",
   "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/kevinveragh/mdsp.git"
-  }
+  "engines": { "node": ">=20.3" },
+  "exports": { ".": "./src/index.js" },
+  "files": ["src", "SPEC.md", "TOOLS.md"],
+  "scripts": {
+    "demo": "node examples/demo.js",
+    "server": "node examples/server.js",
+    "client": "node examples/client.js",
+    "test": "node --test"
+  },
+  "repository": { "type": "git", "url": "git+https://github.com/kevinveragh/mdsp.git" },
+  "dependencies": { "ws": "^8.18.0" }
 }
